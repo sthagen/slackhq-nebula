@@ -338,6 +338,26 @@ func TestUnmarshalCertificateV2(t *testing.T) {
 	require.EqualError(t, err, "bad wire format")
 }
 
+func TestUnmarshalCertificateV2_UnknownCurve(t *testing.T) {
+	ca, _, _, _ := NewTestCaCert(Version2, Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	c := ca.Copy().(*certificateV2)
+	c.curve = Curve(9)
+	b, err := c.Marshal()
+	require.NoError(t, err)
+
+	// It still parses so tools can show it, it is refused where it would be used
+	got, err := unmarshalCertificateV2(b, nil, Curve_CURVE25519)
+	require.NoError(t, err)
+	assert.Equal(t, Curve(9), got.Curve())
+
+	// With no curve there is no hash, so it has no fingerprint, and shows without one
+	_, err = got.Fingerprint()
+	require.ErrorIs(t, err, ErrUnknownCurve)
+	js, err := got.MarshalJSON()
+	require.NoError(t, err)
+	assert.NotContains(t, string(js), "fingerprint")
+}
+
 func TestCertificateV2_marshalForSigningStability(t *testing.T) {
 	before := time.Date(1996, time.May, 5, 0, 0, 0, 0, time.UTC)
 	after := before.Add(time.Second * 60).Round(time.Second)

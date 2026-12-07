@@ -28,10 +28,11 @@ func NewRelayManager(ctx context.Context, l *slog.Logger, hostmap *HostMap, c *c
 		hostmap: hostmap,
 	}
 	rm.reload(c, true)
-	c.RegisterReloadCallback(func(c *config.C) {
+	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
 		err := rm.reload(c, false)
 		if err != nil {
 			rm.l.Error("Failed to reload relay_manager", "error", err)
+			r.Failed()
 		}
 	})
 	return rm
@@ -57,15 +58,19 @@ func (rm *relayManager) GetUseRelays() bool {
 // StartRelays drives the relay-establishment side of an outbound handshake attempt.
 // For each candidate relay it either kicks off a handshake to the relay, sends a CreateRelayRequest, retransmits
 // one that may have been lost, or, once the relay is Established, forwards the in-progress
-// stage 0 handshake packet for vpnIp through it.
-func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, stage0 []byte) {
+// stage 0 handshake packets for vpnIp through it: now immediately and later after the
+// handshake repair delay.
+func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, now, later [][]byte) {
 	hostinfo := hh.hostinfo
-	if !rm.GetUseRelays() || len(hostinfo.remotes.relays) == 0 {
+	var relays []netip.Addr
+	if rm.GetUseRelays() {
+		relays = hostinfo.remotes.CopyRelays()
+	}
+	if len(relays) == 0 {
 		hh.lastRelays = nil
 		return
 	}
 
-	relays := hostinfo.remotes.relays
 	listLevel := slog.LevelDebug
 	prior := hh.lastRelays
 	if !slices.Equal(relays, prior) {
@@ -161,7 +166,10 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 		switch existingRelay.State {
 		case Established:
 			hl.Log(context.Background(), level, "Send handshake via relay", "relay", relay.String())
-			f.SendVia(relayHostInfo, existingRelay, stage0, make([]byte, 12), make([]byte, mtu), false, 0)
+			_ = f.handshakeManager.sendFragmented(now, later, func(p []byte) error {
+				f.sendHandshakeVia(relayHostInfo, existingRelay, p)
+				return nil
+			}, hh.repairOwner())
 		case Disestablished:
 			// Mark this relay as 'requested'
 			relayHostInfo.relayState.UpdateRelayForByIpState(vpnIp, Requested)
@@ -215,7 +223,7 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 			fallthrough
 		default:
 			hl.Error("Relay unexpected state",
-				"vpnIp", vpnIp,
+				"vpnAddr", vpnIp,
 				"state", existingRelay.State,
 				"relay", relay,
 			)
@@ -267,9 +275,10 @@ func AddRelay(l *slog.Logger, relayHostInfo *HostInfo, hm *HostMap, vpnIp netip.
 	return 0, errors.New("failed to generate unique localIndexId")
 }
 
-// EstablishRelay updates a Requested Relay to become an Established Relay, which can pass traffic.
-func (rm *relayManager) EstablishRelay(relayHostInfo *HostInfo, m *NebulaControl) (*Relay, error) {
-	relay, ok := relayHostInfo.relayState.CompleteRelayByIdx(m.InitiatorRelayIndex, m.ResponderRelayIndex)
+// EstablishRelay updates a Requested Relay to become an Established Relay, which can pass traffic. wasRequested reports
+// whether this call is the one that brought it up.
+func (rm *relayManager) EstablishRelay(relayHostInfo *HostInfo, m *NebulaControl) (relay *Relay, wasRequested bool, err error) {
+	relay, wasRequested, ok := relayHostInfo.relayState.CompleteRelayByIdx(m.InitiatorRelayIndex, m.ResponderRelayIndex)
 	if !ok {
 		var relayFrom, relayTo any
 		if m.RelayFromAddr == nil {
@@ -289,10 +298,10 @@ func (rm *relayManager) EstablishRelay(relayHostInfo *HostInfo, m *NebulaControl
 			"relayFrom", relayFrom,
 			"relayTo", relayTo,
 		)
-		return nil, fmt.Errorf("unknown relay")
+		return nil, false, fmt.Errorf("unknown relay")
 	}
 
-	return relay, nil
+	return relay, wasRequested, nil
 }
 
 func (rm *relayManager) HandleControlMsg(h *HostInfo, d []byte, f *Interface) {
@@ -353,13 +362,23 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 		"vpnAddrs", h.vpnAddrs,
 	)
 
-	relay, err := rm.EstablishRelay(h, m)
+	relay, wasRequested, err := rm.EstablishRelay(h, m)
 	if err != nil {
 		rm.l.Error("Failed to update relay for relayTo", "error", err)
 		return
 	}
 	// Do I need to complete the relays now?
 	if relay.Type == TerminalType {
+		if !wasRequested {
+			// A late duplicate response, or a replay: the handshake already went when the relay came up, and retries
+			// use it from there.
+			return
+		}
+		// The relay I asked for is up; a handshake waiting on it can go now.
+		f.handshakeManager.relayEstablished(relay.PeerAddr, h.vpnAddrs[0], func(p []byte) error {
+			f.sendHandshakeVia(h, relay, p)
+			return nil
+		})
 		return
 	}
 	// I'm the middle man. Let the initiator know that the I've established the relay they requested.
@@ -525,6 +544,10 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 	} else {
 		// the target is not me. Create a relay to the target, from me.
 		if !rm.GetAmRelay() {
+			return
+		}
+		if !slices.Contains(h.vpnAddrs, from) {
+			logMsg.Info("Discarding relay request where relayFrom is not the sending peer")
 			return
 		}
 		peer := rm.hostmap.QueryVpnAddr(target)

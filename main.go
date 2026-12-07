@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/cpupick"
 	"github.com/slackhq/nebula/noiseutil"
@@ -51,13 +53,42 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	// Print the config if in test, the exit comes later
 	if configTest {
-		b, err := yaml.Marshal(c.Settings)
+		b, err := yaml.Marshal(redactSettings(c.Settings))
 		if err != nil {
 			return nil, err
 		}
 
 		// Print the final config
 		l.Info(string(b))
+	}
+
+	// Host DNS recovery is the one thing that touches the system this early: a previous run that crashed
+	// may have left the resolver pointed at stale DNS configuration, and we want to clean that up in case
+	// we're stuck in some kind of crash loop.
+	//
+	// A stanza that does not load is fatal, but recovery runs first: the broken stanza may be the
+	// reason we are crash looping, and nothing else is going to put the host's resolver back.
+	var hd *hostDNS
+	var hdErr error
+	if configTest {
+		// Avoid actually building a manager when we're just validating the config. Doing so might
+		// cause dnsconfig to log an error on unsupported hosts.
+		_, hdErr = loadHostDNSConfig(c, c.GetBool("tun.disabled", false))
+	} else {
+		// Set up a hostDNS whether it's configured or not, so we can remove stale
+		// host config in the event of a restart after an unclean shutdown.
+		hd, hdErr = newHostDNSFromConfig(l, c)
+		defer func() {
+			if retcon == nil {
+				hd.Restore()
+			}
+		}()
+		// Start recovery before everything is up, to give us the best chance of recovering
+		// in a persistent failure case.
+		hd.Recover()
+	}
+	if hdErr != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to configure host DNS", hdErr)
 	}
 
 	pki, err := NewPKIFromConfig(l, c)
@@ -71,14 +102,18 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	}
 	l.Info("Firewall started", "firewallHashes", fw.GetRuleHashes())
 
-	ssh, err := sshd.NewSSHServer(ctx, l.With("subsystem", "sshd"))
+	// The command registry is shared by every surface that exposes these commands, so a
+	// command cannot reach one of them without reaching the others.
+	cmdRegistry := commands.New()
+
+	ssh, err := sshd.NewSSHServer(ctx, l.With("subsystem", "sshd"), cmdRegistry)
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Error while creating SSH server", err)
 	}
 	wireSSHReload(l, ssh, c)
 	var sshStart func()
 	if c.GetBool("sshd.enabled", false) {
-		sshStart, err = configSSH(l, ssh, c)
+		sshStart, err = configSSH(l, ssh, c, nil)
 		if err != nil {
 			l.Warn("Failed to configure sshd, ssh debugging will not be available", "error", err)
 			sshStart = nil
@@ -197,7 +232,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			if err != nil {
 				return nil, util.NewContextualError("Failed to open udp listener", m{"queue": i}, err)
 			}
-			udpServer.ReloadConfig(c)
+			udpServer.ReloadConfig(c, nil)
 			udpConns[i] = udpServer
 
 			// If port is dynamic, discover it before the next pass through the for loop
@@ -214,8 +249,11 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	hostMap := NewHostMapFromConfig(l, c)
 	punchy := NewPunchyFromConfig(l, c, udpConns[0])
-	connManager := newConnectionManagerFromConfig(l, c, hostMap, punchy)
-	lightHouse, err := NewLightHouseFromConfig(ctx, l, c, pki.getCertState(), udpConns[0], punchy)
+	connManager, err := newConnectionManagerFromConfig(l, c, hostMap, punchy)
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to initialize connection manager", err)
+	}
+	lightHouse, err := newLightHouseFromConfig(ctx, l, c, pki.getCertState(), udpConns[0], punchy, configTest)
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to initialize lighthouse handler", err)
 	}
@@ -227,15 +265,28 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		messageMetrics = newMessageMetricsOnlyRecvError()
 	}
 
+	tryInterval := c.GetDuration("handshakes.try_interval", DefaultHandshakeTryInterval)
+	fragmentCfg, err := fragmentConfigFrom(c, tryInterval)
+	if err == nil {
+		err = fragmentCfg.checkCurve(pki.getCertState().GetDefaultCertificate().Curve())
+	}
+	if err != nil {
+		return nil, util.ContextualizeIfNeeded("Failed to load handshake fragment settings", err)
+	}
 	handshakeConfig := HandshakeConfig{
-		tryInterval:    c.GetDuration("handshakes.try_interval", DefaultHandshakeTryInterval),
+		tryInterval:    tryInterval,
 		retries:        int64(c.GetInt("handshakes.retries", DefaultHandshakeRetries)),
 		triggerBuffer:  c.GetInt("handshakes.trigger_buffer", DefaultHandshakeTriggerBuffer),
+		fragment:       fragmentCfg,
 		messageMetrics: messageMetrics,
+	}
+	if handshakeConfig.tryInterval <= 0 {
+		return nil, fmt.Errorf("handshakes.try_interval must be greater than 0, got: %s", handshakeConfig.tryInterval)
 	}
 
 	handshakeManager := NewHandshakeManager(l, hostMap, lightHouse, udpConns[0], handshakeConfig)
 	lightHouse.handshakeTrigger = handshakeManager.trigger
+	c.RegisterReloadCallback(handshakeManager.reloadFragment)
 
 	ds, err := newDnsServerFromConfig(ctx, l, pki, hostMap, c)
 	if err != nil {
@@ -264,7 +315,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				l.Info("tun.pin_threads_key is port number")
 				key = uint64(ap.Port())
 			} else {
-				l.Warn("Failed to get a port number for tun.pin_threads_key, falling back to PID", "err", err)
+				l.Warn("Failed to get a port number for tun.pin_threads_key, falling back to PID", "error", err)
 			}
 		default:
 			l.Warn("tun.pin_threads_key is invalid, using PID")
@@ -311,6 +362,16 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		lightHouse.ifce = ifce
 
 		ifce.RegisterConfigChangeCallbacks(c)
+		// These are only read at startup
+		c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
+			r.RestartRequiredIfChanged(
+				"routines", "tun.routines", "listen.routines", "firewall.conntrack.routine_cache_timeout",
+				"listen.port", "listen.host", "stats.message_metrics",
+				"handshakes.try_interval", "handshakes.retries", "handshakes.trigger_buffer",
+				"tun.drop_local_broadcast", "tun.drop_multicast",
+			)
+			r.RestartRequiredIfChanged(osStartupOnlyKeys...)
+		})
 		ifce.reloadDisconnectInvalid(c)
 		ifce.reloadSendRecvError(c)
 		ifce.reloadAcceptRecvError(c)
@@ -333,13 +394,14 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, nil
 	}
 
-	attachCommands(l, c, ssh, ifce)
+	attachCommands(l, c, cmdRegistry, ifce)
 
 	networkChanges := udp.NewNetworkChangeMonitor(ctx, l, c)
 
 	return &Control{
 		state:                  StateReady,
 		f:                      ifce,
+		commands:               cmdRegistry,
 		l:                      l,
 		ctx:                    ctx,
 		cancel:                 cancel,
@@ -349,6 +411,8 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		lighthouseStart:        lightHouse.StartUpdateWorker,
 		networkChangeStart:     networkChanges.Start,
 		connectionManagerStart: connManager.Start,
+		hostDNSStart:           hd.Start,
+		hostDNSRestore:         hd.Restore,
 	}, nil
 }
 
@@ -411,7 +475,7 @@ func parseCpuAffinity(c *config.C, l *slog.Logger, routines int) []int {
 	}
 	if len(cpus) != routines {
 		l.Warn("tun.cpu_affinity length doesn't match routines; queues will modulo-cycle through the list",
-			"affinity_len", len(cpus), "routines", routines)
+			"affinityLen", len(cpus), "routines", routines)
 	}
 	return cpus
 }
@@ -429,4 +493,22 @@ func moduleVersion() string {
 	}
 
 	return ""
+}
+
+// redactSettings returns a copy of settings with inline private key PEMs replaced, so the config test
+// dump does not log them.
+func redactSettings(settings map[string]any) map[string]any {
+	settings = maps.Clone(settings)
+	for _, k := range [][2]string{{"pki", "key"}, {"sshd", "host_key"}} {
+		section, ok := settings[k[0]].(map[string]any)
+		if !ok {
+			continue
+		}
+		if v, _ := section[k[1]].(string); strings.Contains(v, "-----BEGIN") {
+			section = maps.Clone(section)
+			section[k[1]] = "<inline>"
+			settings[k[0]] = section
+		}
+	}
+	return settings
 }

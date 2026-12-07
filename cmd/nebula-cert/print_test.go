@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/cert_test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -219,6 +220,23 @@ func Test_printCert(t *testing.T) {
 	assert.NotContains(t, ob.String(), `"details"`)
 }
 
+// A certificate for a curve a newer nebula added can't be used, but print still shows it
+func Test_printCertUnknownCurve(t *testing.T) {
+	_, _, _, caPEM := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	tf, err := os.CreateTemp("", "print-cert")
+	require.NoError(t, err)
+	defer os.Remove(tf.Name())
+	_, err = tf.Write(cert_test.WithCurve(caPEM, cert.Curve(9)))
+	require.NoError(t, err)
+
+	ob := &bytes.Buffer{}
+	eb := &bytes.Buffer{}
+	require.NoError(t, printCert([]string{"-json", "-path", tf.Name()}, ob, eb))
+	assert.Contains(t, ob.String(), `"curve":"9"`)
+	assert.NotContains(t, ob.String(), "fingerprint")
+	assert.Empty(t, eb.String())
+}
+
 // NewTestCaCert will generate a CA cert
 func NewTestCaCert(name string, pubKey, privKey []byte, before, after time.Time, networks, unsafeNetworks []netip.Prefix, groups []string) (cert.Certificate, []byte) {
 	var err error
@@ -262,7 +280,10 @@ func NewTestCert(ca cert.Certificate, signerKey []byte, name string, before, aft
 		networks = []netip.Prefix{netip.MustParsePrefix("10.0.0.123/8")}
 	}
 
-	pub, rawPriv := x25519Keypair()
+	pub, rawPriv, err := cert.GenerateKeypair(cert.Curve_CURVE25519)
+	if err != nil {
+		panic(err)
+	}
 	nc := &cert.TBSCertificate{
 		Version:        cert.Version1,
 		Name:           name,

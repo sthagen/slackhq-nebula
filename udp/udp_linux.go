@@ -135,12 +135,23 @@ func (u *StdConn) Rebind() error {
 	return nil
 }
 
+// SetRecvBuffer tries SO_RCVBUFFORCE, which needs CAP_NET_ADMIN. Without it we
+// fall back to SO_RCVBUF, which the kernel clamps to net.core.rmem_max.
 func (u *StdConn) SetRecvBuffer(n int) error {
-	return unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, n)
+	err := unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, n)
+	if errors.Is(err, unix.EPERM) {
+		err = unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_RCVBUF, n)
+	}
+	return err
 }
 
+// SetSendBuffer is SetRecvBuffer for SO_SNDBUFFORCE/SO_SNDBUF and net.core.wmem_max.
 func (u *StdConn) SetSendBuffer(n int) error {
-	return unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, n)
+	err := unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, n)
+	if errors.Is(err, unix.EPERM) {
+		err = unix.SetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_SNDBUF, n)
+	}
+	return err
 }
 
 func (u *StdConn) SetSoMark(mark int) error {
@@ -157,6 +168,10 @@ func (u *StdConn) GetSendBuffer() (int, error) {
 
 func (u *StdConn) GetSoMark() (int, error) {
 	return unix.GetsockoptInt(u.sysFd, unix.SOL_SOCKET, unix.SO_MARK)
+}
+
+func (u *StdConn) IPv4Only() bool {
+	return u.isV4
 }
 
 func (u *StdConn) LocalAddr() (netip.AddrPort, error) {
@@ -255,6 +270,10 @@ func (u *StdConn) ListenOut(r EncReader, flush func()) error {
 	msgs, buffers, names, _ := prepareRawMessages(u.batch, bufSize, cmsgSpace)
 
 	for {
+		// A shut down socket still queues and returns datagrams, a busy reader would never see an empty read
+		if u.closed.Load() {
+			return net.ErrClosed
+		}
 		if cmsgSpace > 0 {
 			for i := range msgs {
 				setMsgControllen(&msgs[i].Hdr, cmsgSpace)
@@ -392,30 +411,41 @@ func writeSockaddr(buf []byte, addr netip.AddrPort, isV4 bool) (int, error) {
 	return unix.SizeofSockaddrInet6, nil
 }
 
-func (u *StdConn) ReloadConfig(c *config.C) {
+func (u *StdConn) ReloadConfig(c *config.C, r *config.Reload) {
 	b := c.GetInt("listen.read_buffer", 0)
 	if b > 0 {
 		if err := u.SetRecvBuffer(b); err == nil {
-			if s, err := u.GetRecvBuffer(); err == nil {
+			// The kernel reports double the requested size
+			if s, err := u.GetRecvBuffer(); err == nil && s >= 2*b {
 				u.l.Info("listen.read_buffer was set", "size", s)
+			} else if err == nil {
+				u.l.Warn("listen.read_buffer was limited by the system",
+					"requested", b, "size", s,
+					"hint", "raise net.core.rmem_max or grant CAP_NET_ADMIN")
 			} else {
 				u.l.Warn("Failed to get listen.read_buffer", "error", err)
 			}
 		} else {
 			u.l.Error("Failed to set listen.read_buffer", "error", err)
+			r.Failed()
 		}
 	}
 
 	b = c.GetInt("listen.write_buffer", 0)
 	if b > 0 {
 		if err := u.SetSendBuffer(b); err == nil {
-			if s, err := u.GetSendBuffer(); err == nil {
+			if s, err := u.GetSendBuffer(); err == nil && s >= 2*b {
 				u.l.Info("listen.write_buffer was set", "size", s)
+			} else if err == nil {
+				u.l.Warn("listen.write_buffer was limited by the system",
+					"requested", b, "size", s,
+					"hint", "raise net.core.wmem_max or grant CAP_NET_ADMIN")
 			} else {
 				u.l.Warn("Failed to get listen.write_buffer", "error", err)
 			}
 		} else {
 			u.l.Error("Failed to set listen.write_buffer", "error", err)
+			r.Failed()
 		}
 	}
 
@@ -430,6 +460,7 @@ func (u *StdConn) ReloadConfig(c *config.C) {
 			}
 		} else {
 			u.l.Error("Failed to set listen.so_mark", "error", err)
+			r.Failed()
 		}
 	}
 }
@@ -443,12 +474,16 @@ func (u *StdConn) getMemInfo(meminfo *[unix.SK_MEMINFO_VARS]uint32) error {
 	return nil
 }
 
-func (u *StdConn) Close() error {
+// Shutdown wakes the reader without releasing the fd, Close only once it has exited
+func (u *StdConn) Shutdown() error {
 	u.closed.Store(true)
-	// Wake the reader parked in recvmmsg. shutdown(2) on an unconnected socket
-	// returns ENOTCONN but still wakes it, so ignore the error.
-	// The reader then sees closed and stops touching the fd, making the Close below safe.
+	// shutdown(2) on an unconnected socket returns ENOTCONN but still wakes the reader, so ignore the error
 	_ = unix.Shutdown(u.sysFd, unix.SHUT_RDWR)
+	return nil
+}
+
+func (u *StdConn) Close() error {
+	_ = u.Shutdown()
 	return unix.Close(u.sysFd)
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -87,15 +88,15 @@ func TestReloadLighthouseInterval(t *testing.T) {
 	lh.ifce = &mockEncWriter{}
 
 	// The first one routine is kicked off by main.go currently, lets make sure that one dies
-	require.NoError(t, c.ReloadConfigString("lighthouse:\n  interval: 5"))
+	require.NoError(t, c.ReloadConfigString("lighthouse:\n  interval: 5").Err)
 	assert.Equal(t, int64(5), lh.interval.Load())
 
 	// Subsequent calls are killed off by the LightHouse.Reload function
-	require.NoError(t, c.ReloadConfigString("lighthouse:\n  interval: 10"))
+	require.NoError(t, c.ReloadConfigString("lighthouse:\n  interval: 10").Err)
 	assert.Equal(t, int64(10), lh.interval.Load())
 
 	// If this completes then nothing is stealing our reload routine
-	require.NoError(t, c.ReloadConfigString("lighthouse:\n  interval: 11"))
+	require.NoError(t, c.ReloadConfigString("lighthouse:\n  interval: 11").Err)
 	assert.Equal(t, int64(11), lh.interval.Load())
 }
 
@@ -296,7 +297,7 @@ func TestLighthouse_reload(t *testing.T) {
 	require.NoError(t, err)
 	c.ReloadConfigString(string(rc))
 
-	err = lh.reload(c, false)
+	err = lh.reload(c, false, nil)
 	require.NoError(t, err)
 }
 
@@ -334,7 +335,7 @@ func TestLighthouse_reloadStaticHostMap(t *testing.T) {
 	}
 	rc, err := yaml.Marshal(nc)
 	require.NoError(t, err)
-	require.NoError(t, c.ReloadConfigString(string(rc)))
+	require.NoError(t, c.ReloadConfigString(string(rc)).Err)
 
 	rl := lh.Query(staticHost)
 	require.NotNil(t, rl)
@@ -350,7 +351,7 @@ func TestLighthouse_reloadStaticHostMap(t *testing.T) {
 	}
 	rc, err = yaml.Marshal(nc)
 	require.NoError(t, err)
-	require.NoError(t, c.ReloadConfigString(string(rc)))
+	require.NoError(t, c.ReloadConfigString(string(rc)).Err)
 
 	rl = lh.Query(staticHost)
 	require.NotNil(t, rl)
@@ -358,7 +359,7 @@ func TestLighthouse_reloadStaticHostMap(t *testing.T) {
 	assert.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("1.1.1.1:4242")}, rl.CopyAddrs([]netip.Prefix{}))
 
 	// Reload with the same config. An unchanged entry must not duplicate.
-	require.NoError(t, c.ReloadConfigString(string(rc)))
+	require.NoError(t, c.ReloadConfigString(string(rc)).Err)
 
 	rl = lh.Query(staticHost)
 	require.NotNil(t, rl)
@@ -373,7 +374,7 @@ func TestLighthouse_reloadStaticHostMap(t *testing.T) {
 	}
 	rc, err = yaml.Marshal(nc)
 	require.NoError(t, err)
-	require.NoError(t, c.ReloadConfigString(string(rc)))
+	require.NoError(t, c.ReloadConfigString(string(rc)).Err)
 
 	// Add a second host alongside the first. Both should be present, neither duplicated.
 	nc = map[string]any{
@@ -384,7 +385,7 @@ func TestLighthouse_reloadStaticHostMap(t *testing.T) {
 	}
 	rc, err = yaml.Marshal(nc)
 	require.NoError(t, err)
-	require.NoError(t, c.ReloadConfigString(string(rc)))
+	require.NoError(t, c.ReloadConfigString(string(rc)).Err)
 
 	rl = lh.Query(staticHost)
 	require.NotNil(t, rl)
@@ -406,7 +407,7 @@ func TestLighthouse_reloadStaticHostMap(t *testing.T) {
 	}
 	rc, err = yaml.Marshal(nc)
 	require.NoError(t, err)
-	require.NoError(t, c.ReloadConfigString(string(rc)))
+	require.NoError(t, c.ReloadConfigString(string(rc)).Err)
 
 	_, isStatic := lh.GetStaticHostList()[staticHost]
 	assert.False(t, isStatic)
@@ -928,7 +929,7 @@ func TestLighthouse_PunchNotificationDoesNotCloseLockCycle(t *testing.T) {
 			remotes:         lh.QueryCache([]netip.Addr{inbound}),
 			HandshakePacket: map[uint8][]byte{handshakePacketStage0: {byte(idx)}},
 		}
-		if _, err := hm.CheckAndComplete(hi, handshakePacketStage0, f); err == nil {
+		if _, err := hm.CheckAndComplete(hi, f); err == nil {
 			mainHM.DeleteHostInfo(hi)
 		}
 	})
@@ -966,13 +967,13 @@ func TestLighthouse_reloadRelaysTriggersUpdate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, lh.updateTrigger)
 
-	require.NoError(t, c.ReloadConfigString(base+"relay:\n  relays: [10.128.0.6]\n"))
+	require.NoError(t, c.ReloadConfigString(base+"relay:\n  relays: [10.128.0.6]\n").Err)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.6")}, lh.GetRelaysForMe())
 	require.Len(t, lh.updateTrigger, 1)
 	<-lh.updateTrigger
 
 	// The config changed but what we advertise did not, a bad entry is skipped
-	require.NoError(t, c.ReloadConfigString(base+"relay:\n  relays: [10.128.0.6, nope]\n"))
+	require.NoError(t, c.ReloadConfigString(base+"relay:\n  relays: [10.128.0.6, nope]\n").Err)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.6")}, lh.GetRelaysForMe())
 	assert.Empty(t, lh.updateTrigger)
 }
@@ -988,12 +989,162 @@ func TestLighthouse_reloadAmRelayAlone(t *testing.T) {
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.5")}, lh.GetRelaysForMe())
 
 	// Relays aren't allowed to have relays, flipping am_relay alone must drop them and tell the lighthouses
-	require.NoError(t, c.ReloadConfigString(base+"  am_relay: true\n"))
+	require.NoError(t, c.ReloadConfigString(base+"  am_relay: true\n").Err)
 	assert.Empty(t, lh.GetRelaysForMe())
 	require.Len(t, lh.updateTrigger, 1)
 	<-lh.updateTrigger
 
-	require.NoError(t, c.ReloadConfigString(base+"  am_relay: false\n"))
+	require.NoError(t, c.ReloadConfigString(base+"  am_relay: false\n").Err)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.5")}, lh.GetRelaysForMe())
 	require.Len(t, lh.updateTrigger, 1)
+}
+
+func TestLighthouse_reloadRestartRequired(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	base := "lighthouse:\n  am_lighthouse: true\n"
+	require.NoError(t, c.LoadString(base+"listen:\n  port: 4242\n"))
+
+	_, err := NewLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), nil, nil)
+	require.NoError(t, err)
+
+	res := c.ReloadConfigString(base + "listen:\n  port: 4242\n")
+	require.NoError(t, res.Err)
+	assert.False(t, res.RestartRequired)
+	res = c.ReloadConfigString(base + "listen:\n  port: 4243\n")
+	require.NoError(t, res.Err)
+	assert.True(t, res.RestartRequired)
+}
+
+// A relay that doesn't parse is skipped and the rest are used, the reload says one was skipped
+func TestLighthouse_reloadBadRelayFails(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("listen:\n  port: 4242\n"))
+	lh, err := NewLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), nil, nil)
+	require.NoError(t, err)
+
+	res := c.ReloadConfigString("listen:\n  port: 4242\nrelay:\n  relays: [10.128.0.2, nope]\n")
+	require.NoError(t, res.Err)
+	assert.True(t, res.Failed)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.2")}, lh.GetRelaysForMe())
+}
+
+// An advertise_addrs entry inside our own network is skipped and the rest are used, the reload says one was skipped
+func TestLighthouse_reloadAdvertiseAddrInNetworkFails(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("listen:\n  port: 4242\n"))
+	lh, err := NewLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), nil, nil)
+	require.NoError(t, err)
+
+	res := c.ReloadConfigString("listen:\n  port: 4242\nlighthouse:\n  advertise_addrs: [\"1.2.3.4:4242\", \"10.128.0.5:4242\"]\n")
+	require.NoError(t, res.Err)
+	assert.True(t, res.Failed)
+	assert.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("1.2.3.4:4242")}, lh.GetAdvertiseAddrs())
+}
+
+// recordingConn is a udp.Conn that records where it was asked to write
+type recordingConn struct {
+	udp.NoopConn
+	v4Only bool
+
+	mu     sync.Mutex
+	writes []netip.AddrPort
+}
+
+func (c *recordingConn) IPv4Only() bool { return c.v4Only }
+
+func (c *recordingConn) WriteTo(_ []byte, addr netip.AddrPort) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writes = append(c.writes, addr)
+	return nil
+}
+
+func (c *recordingConn) written() []netip.AddrPort {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.writes)
+}
+
+func TestLighthouse_V4OnlySocket(t *testing.T) {
+	for _, v4Only := range []bool{true, false} {
+		l := test.NewLogger()
+		c := config.NewC(l)
+		lh, err := NewLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), &recordingConn{v4Only: v4Only}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, v4Only, lh.v4Only)
+		assert.Equal(t, v4Only, lh.QueryCache([]netip.Addr{netip.MustParseAddr("10.128.0.2")}).v4Only)
+	}
+}
+
+func TestLighthouse_V4OnlySkipsIPv6PunchTargets(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	c.Settings["punchy"] = map[string]any{"delay": "1ms"}
+	pc := &recordingConn{v4Only: true}
+	p := NewPunchyFromConfig(l, c, pc)
+	lh, err := NewLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), pc, p)
+	require.NoError(t, err)
+	p.Start(t.Context(), nil, nil, lh)
+
+	lhAddr := netip.MustParseAddr("10.128.0.100")
+	lh.lighthouses.Store(&[]netip.Addr{lhAddr})
+
+	v4 := netip.MustParseAddrPort("1.2.3.4:4242")
+	n := &NebulaMeta{
+		Type: NebulaMeta_HostPunchNotification,
+		Details: &NebulaMetaDetails{
+			VpnAddr:     netAddrToProtoAddr(netip.MustParseAddr("10.128.0.2")),
+			V4AddrPorts: []*V4AddrPort{netAddrToProtoV4AddrPort(v4.Addr(), v4.Port())},
+			V6AddrPorts: []*V6AddrPort{newIp6AndPortFromString("[1::1]:4242")},
+		},
+	}
+	lh.NewRequestHandler().handleHostPunchNotification(n, []netip.Addr{lhAddr}, nil)
+
+	require.Eventually(t, func() bool { return len(pc.written()) > 0 }, time.Second, time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	assert.Equal(t, []netip.AddrPort{v4}, pc.written())
+}
+
+func TestLighthouse_V4OnlyDoesNotAdvertiseIPv6LocalAddrs(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	c.Settings["listen"] = map[string]any{"port": 4242}
+	c.Settings["lighthouse"] = map[string]any{"advertise_addrs": []any{"[2001::5]:4242"}}
+	lh, err := NewLightHouseFromConfig(t.Context(), l, c, testCertState(netip.MustParsePrefix("10.128.0.1/24")), &recordingConn{v4Only: true}, nil)
+	require.NoError(t, err)
+
+	lh.localAddrsFn = func(*LocalAllowList) []netip.Addr {
+		return []netip.Addr{netip.MustParseAddr("192.168.0.1"), netip.MustParseAddr("fd00::1")}
+	}
+	lh.lighthouses.Store(&[]netip.Addr{netip.MustParseAddr("10.128.0.100")})
+	w := &testEncWriter{protocolVersion: cert.Version2}
+	lh.ifce = w
+
+	lh.SendUpdate()
+	require.NotNil(t, w.lastReply.msg)
+	assertIp4InArray(t, w.lastReply.msg.Details.V4AddrPorts, netip.MustParseAddrPort("192.168.0.1:4242"))
+	require.Len(t, w.lastReply.msg.Details.V6AddrPorts, 1)
+	assert.Equal(t, netip.MustParseAddrPort("[2001::5]:4242"), protoV6AddrPortToNetAddrPort(w.lastReply.msg.Details.V6AddrPorts[0]))
+}
+
+func TestLighthouse_configTestSkipsAdvertiseAddrLookup(t *testing.T) {
+	l := test.NewLogger()
+	cs := testCertState(netip.MustParsePrefix("10.128.0.1/24"))
+	c := config.NewC(l)
+
+	c.Settings["lighthouse"] = map[string]any{"advertise_addrs": []any{"nebula-test.invalid:4242", "1.2.3.4:4242"}}
+	lh, err := newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("1.2.3.4:4242")}, lh.GetAdvertiseAddrs())
+
+	c.Settings["lighthouse"] = map[string]any{"advertise_addrs": []any{"nebula-test.invalid:port"}}
+	_, err = newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, true)
+	require.ErrorContains(t, err, "Unable to parse port")
+
+	c.Settings["lighthouse"] = map[string]any{"advertise_addrs": []any{":4242"}}
+	_, err = newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, true)
+	require.ErrorContains(t, err, "Unable to lookup")
 }

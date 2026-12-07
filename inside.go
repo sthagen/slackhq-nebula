@@ -163,7 +163,7 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 
 	// One traffic-out mark covers every segment of the superpacket; doing it
 	// per segment in sendInsideEncrypt paid an atomic store up to ~45 extra
-	// times per TSO packet, inside writeLock under boring crypto.
+	// times per TSO packet, inside writeLock under fips140.
 	//
 	// We rebound since this tunnel last sent, ask the lighthouse to get the far side punching at us again
 	if f.connectionManager.Out(hostinfo) {
@@ -327,16 +327,17 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 			f.l.Error("Gateway buckets not calculated, fallback from ECMP to random routing. Please report this bug.")
 		}
 
-		var handshakeInfoForChosenGateway *HandshakeHostInfo
-		var hhReceiver = func(hh *HandshakeHostInfo) {
-			handshakeInfoForChosenGateway = hh
+		if hostinfo, ready = f.handshakeManager.GetOrHandshake(gatewayAddr, nil); ready {
+			return hostinfo, true
 		}
 
-		// Store the handshakeHostInfo for later.
-		// If this node is not reachable we will attempt other nodes, if none are reachable we will
-		// cache the packet for this gateway.
-		if hostinfo, ready = f.handshakeManager.GetOrHandshake(gatewayAddr, hhReceiver); ready {
-			return hostinfo, true
+		// Wait for the chosen gateway's handshake, as a single gateway route does. Sending the packet to another
+		// gateway would split its flow once the handshake completes. Only a down gateway is passed over, see
+		// ecmpGateways for the cases that still split a flow.
+		// The packet is cached through GetOrHandshake so it happens under the handshake manager lock: the handshake
+		// may have completed since the call above, and a packet cached after its store was sent would be lost.
+		if f.handshakeManager.ecmpGateways.isUp(gatewayAddr) {
+			return f.handshakeManager.GetOrHandshake(gatewayAddr, cacheCallback)
 		}
 
 		// It appears the selected gateway cannot be reached, find another gateway to fallback on.
@@ -366,8 +367,7 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 		}
 
 		// No gateways reachable, cache the packet in the originally chosen gateway
-		cacheCallback(handshakeInfoForChosenGateway)
-		return hostinfo, false
+		return f.handshakeManager.GetOrHandshake(gatewayAddr, cacheCallback)
 	}
 
 }
@@ -448,7 +448,7 @@ func (f *Interface) prepareSendVia(via *HostInfo,
 	nocopy bool,
 ) ([]byte, error) {
 	if noiseutil.EncryptLockNeeded {
-		// NOTE: for goboring AESGCMTLS we need to lock because of the nonce check
+		// NOTE: for fips140 AESGCMTLS we need to lock because of the nonce check
 		via.ConnectionState.writeLock.Lock()
 	}
 	c, ok := via.ConnectionState.NextMessageCounter()
@@ -552,7 +552,7 @@ func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType
 	}
 
 	if noiseutil.EncryptLockNeeded {
-		// NOTE: for goboring AESGCMTLS we need to lock because of the nonce check
+		// NOTE: for fips140 AESGCMTLS we need to lock because of the nonce check
 		ci.writeLock.Lock()
 	}
 	c, ok := ci.NextMessageCounter()

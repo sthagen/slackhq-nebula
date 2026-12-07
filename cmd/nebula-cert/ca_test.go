@@ -48,7 +48,7 @@ func Test_caHelp(t *testing.T) {
 			"  -argon-parallelism uint\n"+
 			"    \tOptional: Argon2 parallelism parameter used for encrypted private key passphrase (default 4)\n"+
 			"  -curve string\n"+
-			"    \tEdDSA/ECDSA Curve (25519, P256) (default \"25519\")\n"+
+			"    \tEdDSA/ECDSA Curve ("+curveFlags()+") (default \"25519\")\n"+
 			"  -duration duration\n"+
 			"    \tOptional: amount of time the certificate should be valid for. Valid time units are seconds: \"s\", minutes: \"m\", hours: \"h\" (default 8760h0m0s)\n"+
 			"  -encrypt\n"+
@@ -330,4 +330,10 @@ type trackingPasswordReader struct {
 func (pr *trackingPasswordReader) ReadPassword() ([]byte, error) {
 	pr.calls++
 	return []byte(""), nil
+}
+
+// -curve's help lists the curves this build has, the classical ones first; hybrid ones follow only in builds that have
+// them.
+func Test_curveFlags(t *testing.T) {
+	assert.True(t, strings.HasPrefix(curveFlags(), "25519, P256"), curveFlags())
 }

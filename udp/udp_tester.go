@@ -85,8 +85,11 @@ type TesterConn struct {
 
 func NewListener(l *slog.Logger, s Settings) (Conn, error) {
 	c := &TesterConn{
-		RxPackets: make(chan *Packet, 10),
-		TxPackets: make(chan *Packet, 10),
+		// A fragmented handshake message is a burst of a dozen packets. The
+		// router moves packets one at a time, so if both directions held fewer
+		// than a burst each, two bursts crossing would deadlock it.
+		RxPackets: make(chan *Packet, 64),
+		TxPackets: make(chan *Packet, 64),
 		done:      make(chan struct{}),
 		l:         l,
 	}
@@ -197,7 +200,7 @@ func (u *TesterConn) ListenOut(r EncReader, flush func()) error {
 	}
 }
 
-func (u *TesterConn) ReloadConfig(*config.C) {}
+func (u *TesterConn) ReloadConfig(*config.C, *config.Reload) {}
 
 func NewUDPStatsEmitter(_ []Conn) func() {
 	// No UDP stats for non-linux
@@ -206,6 +209,11 @@ func NewUDPStatsEmitter(_ []Conn) func() {
 
 func (u *TesterConn) LocalAddr() (netip.AddrPort, error) {
 	return u.GetAddr(), nil
+}
+
+// IPv4Only is false, the test router delivers to any address whichever family this conn's own is
+func (u *TesterConn) IPv4Only() bool {
+	return false
 }
 
 func (u *TesterConn) SupportsMultipleReaders() bool {

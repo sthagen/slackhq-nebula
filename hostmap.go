@@ -187,19 +187,21 @@ func (rs *RelayState) CompleteRelayByIP(vpnIp netip.Addr, remoteIdx uint32) bool
 	return true
 }
 
-func (rs *RelayState) CompleteRelayByIdx(localIdx uint32, remoteIdx uint32) (*Relay, bool) {
+// CompleteRelayByIdx marks the relay with localIdx Established. wasRequested reports whether it was Requested before,
+// so that only the response which brings a relay up, not a late duplicate of it, acts on that.
+func (rs *RelayState) CompleteRelayByIdx(localIdx uint32, remoteIdx uint32) (relay *Relay, wasRequested bool, ok bool) {
 	rs.Lock()
 	defer rs.Unlock()
 	r, ok := rs.relayForByIdx[localIdx]
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	newRelay := *r
 	newRelay.State = Established
 	newRelay.RemoteIndex = remoteIdx
 	rs.relayForByIdx[r.LocalIndex] = &newRelay
 	rs.relayForByAddr[r.PeerAddr] = &newRelay
-	return &newRelay, true
+	return &newRelay, r.State == Requested, true
 }
 
 func (rs *RelayState) QueryRelayForByIp(vpnIp netip.Addr) (*Relay, bool) {
@@ -233,6 +235,9 @@ const (
 	NetworkTypeVPNPeer
 	// NetworkTypeUnsafe is a network from Certificate.UnsafeNetworks()
 	NetworkTypeUnsafe
+	// NetworkTypeUnsafeVPNOverlap is the overlap between a network from Certificate.UnsafeNetworks()
+	// and one of the vpnNetworks in our certificate
+	NetworkTypeUnsafeVPNOverlap
 )
 
 type HostInfo struct {
@@ -259,6 +264,10 @@ type HostInfo struct {
 	// HandshakePacket records the packets used to create this hostinfo
 	// We need these to avoid replayed handshake packets creating new hostinfos which causes churn
 	HandshakePacket map[uint8][]byte
+
+	// handshakeNextSymbol is the next fragment symbol index a responder offers when it resends a fragmented
+	// handshake response, so every resend carries symbols it has not sent before.
+	handshakeNextSymbol atomic.Uint32
 
 	// nextLHQuery is the earliest we can ask the lighthouse for new information.
 	// This is used to limit lighthouse re-queries in chatty clients
@@ -316,9 +325,9 @@ type cachedPacketMetrics struct {
 func NewHostMapFromConfig(l *slog.Logger, c *config.C) *HostMap {
 	hm := newHostMap(l)
 
-	hm.reload(c, true)
-	c.RegisterReloadCallback(func(c *config.C) {
-		hm.reload(c, false)
+	hm.reload(c, true, nil)
+	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
+		hm.reload(c, false, r)
 	})
 
 	l.Info("Main HostMap created", "preferredRanges", hm.GetPreferredRanges())
@@ -337,7 +346,8 @@ func newHostMap(l *slog.Logger) *HostMap {
 	}
 }
 
-func (hm *HostMap) reload(c *config.C, initial bool) {
+// r is nil on the initial load
+func (hm *HostMap) reload(c *config.C, initial bool, r *config.Reload) {
 	if initial || c.HasChanged("preferred_ranges") {
 		var preferredRanges []netip.Prefix
 		rawPreferredRanges := c.GetStringSlice("preferred_ranges", []string{})
@@ -348,8 +358,9 @@ func (hm *HostMap) reload(c *config.C, initial bool) {
 			if err != nil {
 				hm.l.Warn("Failed to parse preferred ranges, ignoring",
 					"error", err,
-					"range", rawPreferredRanges,
+					"range", rawPreferredRange,
 				)
+				r.Failed()
 				continue
 			}
 
@@ -894,6 +905,25 @@ func (i *HostInfo) buildNetworks(myVpnNetworksTable *bart.Lite, c cert.Certifica
 	}
 
 	i.networks = new(bart.Table[NetworkType])
+	for _, network := range c.UnsafeNetworks() {
+		// Mark where an unsafe network overlaps our vpn networks, the firewall must not let the
+		// peer send from vpn addresses that belong to other nodes
+		if myVpnNetworksTable.LookupPrefix(network) {
+			// The unsafe network is inside one of our vpn networks, all of it is overlap.
+			// Ex: vpn network 10.1.0.0/16, unsafe network 10.1.2.0/24, all of 10.1.2.0/24 is overlap
+			i.networks.Insert(network, NetworkTypeUnsafeVPNOverlap)
+		} else {
+			// Any of our vpn networks inside the unsafe network are the overlap, the rest is unsafe.
+			// Ex: vpn network 10.1.0.0/16, unsafe network 10.0.0.0/8, 10.1.0.0/16 is overlap and the rest of 10.0.0.0/8 is unsafe.
+			// On the other hand, an unsafe network assignment of 192.168.0.0/16 would have no overlap.
+			i.networks.Insert(network, NetworkTypeUnsafe)
+			for overlap := range myVpnNetworksTable.Subnets(network) {
+				i.networks.Insert(overlap, NetworkTypeUnsafeVPNOverlap)
+			}
+		}
+	}
+
+	// Insert the peer's own addresses last so an overlap of the same prefix can't replace them
 	for _, network := range c.Networks() {
 		nprefix := netip.PrefixFrom(network.Addr(), network.Addr().BitLen())
 		if myVpnNetworksTable.Contains(network.Addr()) {
@@ -901,10 +931,6 @@ func (i *HostInfo) buildNetworks(myVpnNetworksTable *bart.Lite, c cert.Certifica
 		} else {
 			i.networks.Insert(nprefix, NetworkTypeVPNPeer)
 		}
-	}
-
-	for _, network := range c.UnsafeNetworks() {
-		i.networks.Insert(network, NetworkTypeUnsafe)
 	}
 }
 

@@ -1,11 +1,9 @@
-//go:build !boringcrypto
-
 package noiseutil
 
 import (
 	"crypto/fips140"
 
-	"github.com/flynn/noise"
+	"github.com/DefinedNet/noise"
 )
 
 // EncryptLockNeeded indicates if calls to Encrypt need a lock
@@ -16,10 +14,6 @@ var CipherAESGCM noise.CipherFunc = initAESGCM()
 func initAESGCM() noise.CipherFunc {
 	if fips140.Enabled() {
 		return CipherAESGCMFIPS140
-	} else {
-		return noise.CipherAESGCM
 	}
-
+	return noise.CipherAESGCM
 }
-
-var boringEnabled = false

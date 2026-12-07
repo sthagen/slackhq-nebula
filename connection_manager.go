@@ -47,36 +47,44 @@ type connectionManager struct {
 	l *slog.Logger
 }
 
-func newConnectionManagerFromConfig(l *slog.Logger, c *config.C, hm *HostMap, p *Punchy) *connectionManager {
+func newConnectionManagerFromConfig(l *slog.Logger, c *config.C, hm *HostMap, p *Punchy) (*connectionManager, error) {
+	checkInterval := time.Duration(c.GetInt("timers.connection_alive_interval", 5)) * time.Second
+	pendingDeletionInterval := time.Duration(c.GetInt("timers.pending_deletion_interval", 10)) * time.Second
+
+	if checkInterval <= 0 {
+		return nil, fmt.Errorf("timers.connection_alive_interval must be greater than 0, got: %s", checkInterval)
+	}
+	if pendingDeletionInterval <= 0 {
+		return nil, fmt.Errorf("timers.pending_deletion_interval must be greater than 0, got: %s", pendingDeletionInterval)
+	}
+
+	// We want at least a minimum resolution of 500ms per tick so that we can hit these intervals
+	// pretty close to their configured duration.
+	// The inactivity duration is checked each time a hostinfo ticks through so we don't need the wheel to contain it.
+	minDuration := min(time.Millisecond*500, checkInterval, pendingDeletionInterval)
+	maxDuration := max(checkInterval, pendingDeletionInterval)
+
 	cm := &connectionManager{
-		hostMap:       hm,
-		l:             l,
-		punchy:        p,
-		relayUsed:     make(map[uint32]struct{}),
-		relayUsedLock: &sync.RWMutex{},
+		hostMap:                 hm,
+		l:                       l,
+		punchy:                  p,
+		relayUsed:               make(map[uint32]struct{}),
+		relayUsedLock:           &sync.RWMutex{},
+		checkInterval:           checkInterval,
+		pendingDeletionInterval: pendingDeletionInterval,
+		trafficTimer:            NewLockingTimerWheel[uint32](minDuration, maxDuration),
 	}
 
 	cm.reload(c, true)
-	c.RegisterReloadCallback(func(c *config.C) {
+	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
+		r.RestartRequiredIfChanged("timers.connection_alive_interval", "timers.pending_deletion_interval")
 		cm.reload(c, false)
 	})
 
-	return cm
+	return cm, nil
 }
 
 func (cm *connectionManager) reload(c *config.C, initial bool) {
-	if initial {
-		cm.checkInterval = time.Duration(c.GetInt("timers.connection_alive_interval", 5)) * time.Second
-		cm.pendingDeletionInterval = time.Duration(c.GetInt("timers.pending_deletion_interval", 10)) * time.Second
-
-		// We want at least a minimum resolution of 500ms per tick so that we can hit these intervals
-		// pretty close to their configured duration.
-		// The inactivity duration is checked each time a hostinfo ticks through so we don't need the wheel to contain it.
-		minDuration := min(time.Millisecond*500, cm.checkInterval, cm.pendingDeletionInterval)
-		maxDuration := max(cm.checkInterval, cm.pendingDeletionInterval)
-		cm.trafficTimer = NewLockingTimerWheel[uint32](minDuration, maxDuration)
-	}
-
 	if initial || c.HasChanged("tunnels.inactivity_timeout") {
 		old := cm.getInactivityTimeout()
 		cm.inactivityTimeout.Store((int64)(c.GetDuration("tunnels.inactivity_timeout", 10*time.Minute)))
@@ -378,6 +386,12 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 		hostinfo.logger(cm.l).Info("Tunnel status",
 			"tunnelCheck", m{"state": "dead", "method": "active"},
 		)
+
+		// A dead primary tunnel is as good a sign a gateway is down as a handshake timing out, so packets for a
+		// multi-gateway route go to its other gateways right away instead of waiting on a handshake with this one
+		if mainHostInfo {
+			cm.intf.handshakeManager.ecmpGateways.markDown(hostinfo.vpnAddrs...)
+		}
 
 		return deleteTunnel, hostinfo, nil
 	}

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"strconv"
 	"sync"
@@ -99,9 +100,10 @@ func newStatsServerFromConfig(ctx context.Context, l *slog.Logger, c *config.C, 
 		emitStats:    emitStats,
 	}
 
-	c.RegisterReloadCallback(func(c *config.C) {
+	c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
 		if err := s.reload(c, false); err != nil {
 			s.l.Error("Failed to reload stats from config", "error", err)
+			r.Failed()
 		}
 	})
 
@@ -120,7 +122,7 @@ func newStatsServerFromConfig(ctx context.Context, l *slog.Logger, c *config.C, 
 //   - config changed (still enabled) -> Stop the old, Start the new
 //   - no change -> no-op
 func (s *statsServer) reload(c *config.C, initial bool) error {
-	newCfg, err := loadStatsConfig(c)
+	newCfg, err := loadStatsConfig(c, s.configTest)
 	if err != nil {
 		return err
 	}
@@ -312,7 +314,6 @@ func (s *statsServer) buildRuntime(ctx context.Context, cfg statsConfig) ([]func
 			ConstLabels: prometheus.Labels{
 				"version":         s.buildVersion,
 				"goversion":       runtime.Version(),
-				"boringcrypto":    strconv.FormatBool(boringEnabled()),
 				"fips140Version":  fips140.Version(),
 				"fips140Enabled":  strconv.FormatBool(fips140.Enabled()),
 				"fips140Enforced": strconv.FormatBool(fips140.Enforced()),
@@ -349,7 +350,7 @@ func captureStatsLoop(ctx context.Context, d time.Duration, fns []func(), done c
 	}
 }
 
-func loadStatsConfig(c *config.C) (statsConfig, error) {
+func loadStatsConfig(c *config.C, configTest bool) (statsConfig, error) {
 	cfg := statsConfig{
 		typ: c.GetString("stats.type", ""),
 	}
@@ -369,7 +370,18 @@ func loadStatsConfig(c *config.C) (statsConfig, error) {
 		if cfg.graphite.host == "" {
 			return cfg, errors.New("stats.host can not be empty")
 		}
-		addr, err := net.ResolveTCPAddr(cfg.graphite.protocol, cfg.graphite.host)
+		resolveHost := cfg.graphite.host
+		if configTest {
+			// An empty host still checks the protocol and port but never hits DNS.
+			host, port, err := net.SplitHostPort(resolveHost)
+			if err != nil {
+				return cfg, fmt.Errorf("error while setting up graphite sink: %s", err)
+			}
+			if _, err := netip.ParseAddr(host); err != nil {
+				resolveHost = net.JoinHostPort("", port)
+			}
+		}
+		addr, err := net.ResolveTCPAddr(cfg.graphite.protocol, resolveHost)
 		if err != nil {
 			return cfg, fmt.Errorf("error while setting up graphite sink: %s", err)
 		}

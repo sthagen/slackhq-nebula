@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
@@ -402,6 +403,34 @@ func TestHostMap_RelayState(t *testing.T) {
 
 }
 
+// Only the response that brings a Requested relay up reports it so, not a late duplicate of it or a replay, so a
+// pending handshake goes through a new relay once rather than once per response.
+func TestRelayState_CompleteRelayByIdx(t *testing.T) {
+	peer := netip.MustParseAddr("10.0.0.2")
+	r := &Relay{Type: TerminalType, State: Requested, LocalIndex: 7, PeerAddr: peer}
+	rs := RelayState{relayForByAddr: map[netip.Addr]*Relay{peer: r}, relayForByIdx: map[uint32]*Relay{7: r}}
+
+	_, _, ok := rs.CompleteRelayByIdx(8, 1)
+	assert.False(t, ok, "unknown index")
+
+	relay, wasRequested, ok := rs.CompleteRelayByIdx(7, 42)
+	require.True(t, ok)
+	assert.True(t, wasRequested)
+	assert.Equal(t, Established, relay.State)
+	assert.Equal(t, uint32(42), relay.RemoteIndex)
+	byAddr, _ := rs.QueryRelayForByIp(peer)
+	assert.Same(t, relay, byAddr)
+
+	_, wasRequested, ok = rs.CompleteRelayByIdx(7, 42)
+	require.True(t, ok)
+	assert.False(t, wasRequested, "a duplicate response")
+
+	rs.UpdateRelayForByIdxState(7, Disestablished)
+	_, wasRequested, ok = rs.CompleteRelayByIdx(7, 42)
+	require.True(t, ok)
+	assert.False(t, wasRequested, "a response to a relay nobody is waiting on")
+}
+
 // sentSinceCheck reports whether anything has been sent since the connection manager last looked. Test only:
 // production reads the out bit through takeTraffic on the connection manager tick.
 func (i *HostInfo) sentSinceCheck() bool {
@@ -446,4 +475,59 @@ func TestHostInfo_markOutOnly(t *testing.T) {
 
 	assert.True(t, h.markOut(6), "a relayed send must not consume the epoch edge")
 	assert.False(t, h.markOut(6))
+}
+
+// A preferred range that doesn't parse is skipped and the rest are used, the reload says one was skipped
+func TestHostMap_reloadBadPreferredRangeFails(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("preferred_ranges: [10.0.0.0/8]\n"))
+	hm := NewHostMapFromConfig(l, c)
+
+	res := c.ReloadConfigString("preferred_ranges: [10.0.0.0/8, nope]\n")
+	require.NoError(t, res.Err)
+	assert.True(t, res.Failed)
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, hm.GetPreferredRanges())
+}
+
+func TestHostInfo_buildNetworks_UnsafeVPNOverlap(t *testing.T) {
+	myVpnNetworksTable := new(bart.Lite)
+	myVpnNetworksTable.Insert(netip.MustParsePrefix("1.2.3.0/24"))
+	myVpnNetworksTable.Insert(netip.MustParsePrefix("fd00:1::/64"))
+
+	lookup := func(unsafe ...string) func(string) NetworkType {
+		c := dummyCert{networks: []netip.Prefix{netip.MustParsePrefix("1.2.3.9/24"), netip.MustParsePrefix("fd00:1::9/64")}}
+		for _, u := range unsafe {
+			c.unsafeNetworks = append(c.unsafeNetworks, netip.MustParsePrefix(u))
+		}
+		var h HostInfo
+		h.buildNetworks(myVpnNetworksTable, &c)
+		return func(addr string) NetworkType {
+			nwType, _ := h.networks.Lookup(netip.MustParseAddr(addr))
+			return nwType
+		}
+	}
+
+	// Unsafe networks containing our vpn networks: only the overlap is marked, the peer's own
+	// addresses stay vpn
+	l := lookup("1.2.0.0/16", "fd00::/16")
+	assert.Equal(t, NetworkTypeVPN, l("1.2.3.9"))
+	assert.Equal(t, NetworkTypeVPN, l("fd00:1::9"))
+	assert.Equal(t, NetworkTypeUnsafeVPNOverlap, l("1.2.3.10"))
+	assert.Equal(t, NetworkTypeUnsafeVPNOverlap, l("fd00:1::10"))
+	assert.Equal(t, NetworkTypeUnsafe, l("1.2.5.5"))
+	assert.Equal(t, NetworkTypeUnsafe, l("fd00:2::1"))
+
+	// Unsafe network inside one of our vpn networks: all of it is overlap
+	l = lookup("1.2.3.128/25")
+	assert.Equal(t, NetworkTypeUnsafeVPNOverlap, l("1.2.3.200"))
+	assert.Equal(t, NetworkTypeVPN, l("1.2.3.9"))
+
+	// Unsafe network equal to the peer's own address: the overlap does not replace it
+	l = lookup("1.2.3.9/32")
+	assert.Equal(t, NetworkTypeVPN, l("1.2.3.9"))
+
+	// Unsafe network with no overlap: unchanged
+	l = lookup("192.168.0.0/16")
+	assert.Equal(t, NetworkTypeUnsafe, l("192.168.1.1"))
 }

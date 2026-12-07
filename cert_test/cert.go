@@ -2,16 +2,16 @@ package cert_test
 
 import (
 	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/pem"
 	"io"
 	"net/netip"
 	"time"
 
 	"github.com/slackhq/nebula/cert"
+	"golang.org/x/crypto/cryptobyte"
+	"golang.org/x/crypto/cryptobyte/asn1"
 	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/ed25519"
 )
 
 // testCertNow is the reference "now" used to derive default before/after times
@@ -25,19 +25,12 @@ func NewTestCaCert(version cert.Version, curve cert.Curve, before, after time.Ti
 	var err error
 	var pub, priv []byte
 
-	switch curve {
-	case cert.Curve_CURVE25519:
-		pub, priv, err = ed25519.GenerateKey(rand.Reader)
-	case cert.Curve_P256:
-		privk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// An unknown curve gets no keys, to allow the underlying lib to respond with an error.
+	if curve.Known() {
+		pub, priv, err = cert.GenerateSigningKeypair(curve)
 		if err != nil {
 			panic(err)
 		}
-
-		pub = elliptic.Marshal(elliptic.P256(), privk.PublicKey.X, privk.PublicKey.Y)
-		priv = privk.D.FillBytes(make([]byte, 32))
-	default:
-		// There is no default to allow the underlying lib to respond with an error
 	}
 
 	if before.IsZero() {
@@ -84,14 +77,9 @@ func NewTestCert(v cert.Version, curve cert.Curve, ca cert.Certificate, key []by
 		after = testCertNow.Add(time.Second * 60)
 	}
 
-	var pub, priv []byte
-	switch curve {
-	case cert.Curve_CURVE25519:
-		pub, priv = X25519Keypair()
-	case cert.Curve_P256:
-		pub, priv = P256Keypair()
-	default:
-		panic("unknown curve")
+	pub, priv, err := cert.GenerateKeypair(curve)
+	if err != nil {
+		panic(err)
 	}
 
 	nc := &cert.TBSCertificate{
@@ -220,4 +208,33 @@ func NewTestCAPool(cas ...cert.Certificate) *cert.CAPool {
 		}
 	}
 	return pool
+}
+
+// WithCurve re-encodes a curve25519 v2 certificate PEM as one carrying curve, the way a certificate for a curve a newer
+// nebula added would look. Its signature no longer verifies.
+func WithCurve(certPEM []byte, curve cert.Curve) []byte {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		panic("not a PEM block")
+	}
+
+	in := cryptobyte.String(block.Bytes)
+	var body, details, publicKey, signature cryptobyte.String
+	if !in.ReadASN1(&body, asn1.SEQUENCE) ||
+		!body.ReadASN1Element(&details, asn1.Tag(0).Constructed().ContextSpecific()) ||
+		!body.ReadASN1Element(&publicKey, asn1.Tag(2).ContextSpecific()) ||
+		!body.ReadASN1Element(&signature, asn1.Tag(3).ContextSpecific()) {
+		panic("not a curve25519 v2 certificate")
+	}
+
+	var b cryptobyte.Builder
+	b.AddASN1(asn1.SEQUENCE, func(b *cryptobyte.Builder) {
+		b.AddBytes(details)
+		b.AddASN1(asn1.Tag(1).ContextSpecific(), func(b *cryptobyte.Builder) {
+			b.AddUint8(uint8(curve))
+		})
+		b.AddBytes(publicKey)
+		b.AddBytes(signature)
+	})
+	return pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: b.BytesOrPanic()})
 }

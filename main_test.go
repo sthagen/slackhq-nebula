@@ -72,20 +72,7 @@ func TestMain_ConfigTestReleasesItsGoroutines(t *testing.T) {
 
 	l := test.NewLogger()
 	dir := t.TempDir()
-
-	before := time.Now().Add(-time.Hour)
-	after := time.Now().Add(time.Hour)
-	ca, _, caKey, caPEM := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, before, after, nil, nil, nil)
-	networks := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}
-	_, _, keyPEM, certPEM := cert_test.NewTestCert(
-		cert.Version2, cert.Curve_CURVE25519, ca, caKey, "config-test", before, after, networks, nil, nil)
-
-	caPath := filepath.Join(dir, "ca.pem")
-	certPath := filepath.Join(dir, "cert.pem")
-	keyPath := filepath.Join(dir, "key.pem")
-	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
-	require.NoError(t, os.WriteFile(certPath, certPEM, 0o600))
-	require.NoError(t, os.WriteFile(keyPath, keyPEM, 0o600))
+	caPath, certPath, keyPath := writeTestPKI(t, dir)
 
 	// A static host by address, not by name: the query worker is the goroutine under test and a
 	// hostname would drag a real dns lookup into a unit test.
@@ -122,4 +109,92 @@ firewall:
 	ctrl, err := Main(c, true, "config-test", l, nil)
 	require.NoError(t, err)
 	require.Nil(t, ctrl, "a config test hands back nothing to stop, so it must stop itself")
+}
+
+// TestMain_configTestRejectsABadDNSStanza pins that a dns stanza that does not load stops Main, in a config test
+// as at startup. That makes the config test the place an operator hears about it before deploying it.
+func TestMain_configTestRejectsABadDNSStanza(t *testing.T) {
+	l := test.NewLogger()
+	caPath, certPath, keyPath := writeTestPKI(t, t.TempDir())
+
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(fmt.Sprintf(`
+pki:
+  ca: %s
+  cert: %s
+  key: %s
+dns:
+  enabled: true
+  nameservers: [nope]
+  search_domains: [mesh.example.com]
+firewall:
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: any
+      host: any
+`, caPath, certPath, keyPath)))
+
+	ctrl, err := Main(c, true, "config-test", l, nil)
+	require.ErrorContains(t, err, "entry 1 in dns.nameservers is not an IP address")
+	assert.Nil(t, ctrl)
+}
+
+// writeTestPKI writes a CA and a cert signed by it to dir, and returns their paths for a pki stanza.
+func writeTestPKI(t *testing.T, dir string) (caPath, certPath, keyPath string) {
+	t.Helper()
+	before := time.Now().Add(-time.Hour)
+	after := time.Now().Add(time.Hour)
+	ca, _, caKey, caPEM := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, before, after, nil, nil, nil)
+	networks := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}
+	_, _, keyPEM, certPEM := cert_test.NewTestCert(
+		cert.Version2, cert.Curve_CURVE25519, ca, caKey, "config-test", before, after, networks, nil, nil)
+
+	caPath = filepath.Join(dir, "ca.pem")
+	certPath = filepath.Join(dir, "cert.pem")
+	keyPath = filepath.Join(dir, "key.pem")
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+	require.NoError(t, os.WriteFile(certPath, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyPath, keyPEM, 0o600))
+	return caPath, certPath, keyPath
+}
+
+func TestRedactSettings(t *testing.T) {
+	pem := "-----BEGIN NEBULA X25519 PRIVATE KEY-----\nAAAA\n-----END NEBULA X25519 PRIVATE KEY-----\n"
+	settings := map[string]any{
+		"pki":    map[string]any{"key": pem, "cert": "/etc/nebula/host.crt"},
+		"sshd":   map[string]any{"host_key": pem, "listen": "127.0.0.1:2222"},
+		"punchy": map[string]any{"punch": true},
+	}
+
+	got := redactSettings(settings)
+	assert.Equal(t, map[string]any{"key": "<inline>", "cert": "/etc/nebula/host.crt"}, got["pki"])
+	assert.Equal(t, map[string]any{"host_key": "<inline>", "listen": "127.0.0.1:2222"}, got["sshd"])
+	assert.Equal(t, settings["punchy"], got["punchy"])
+	assert.Equal(t, pem, settings["pki"].(map[string]any)["key"], "the live config must not be modified")
+	assert.Equal(t, pem, settings["sshd"].(map[string]any)["host_key"], "the live config must not be modified")
+
+	paths := map[string]any{"pki": map[string]any{"key": "/etc/nebula/host.key"}, "sshd": map[string]any{"host_key": "/etc/nebula/ssh_host_ed25519_key"}}
+	assert.Equal(t, paths, redactSettings(paths))
+}
+
+func TestMain_configTestRejectsZeroTimers(t *testing.T) {
+	l := test.NewLogger()
+	caPath, certPath, keyPath := writeTestPKI(t, t.TempDir())
+
+	for stanza, want := range map[string]string{
+		"handshakes:\n  try_interval: 0s":          "handshakes.try_interval must be greater than 0",
+		"timers:\n  connection_alive_interval: 0":  "timers.connection_alive_interval must be greater than 0",
+		"timers:\n  pending_deletion_interval: -1": "timers.pending_deletion_interval must be greater than 0",
+	} {
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(fmt.Sprintf("pki:\n  ca: %s\n  cert: %s\n  key: %s\n%s\n", caPath, certPath, keyPath, stanza)))
+
+		ctrl, err := Main(c, true, "config-test", l, nil)
+		require.ErrorContains(t, err, want)
+		assert.Nil(t, ctrl)
+	}
 }
